@@ -98,7 +98,7 @@
                     <ul class="list-disc pl-5 space-y-2">
                         <li><strong class="text-blue-400">Zápis dne:</strong> Vyber datum, zaklikni hráče u stolu a po každé hře klikni na vítěze.</li>
                         <li><strong class="text-amber-400">Vrátit krok:</strong> Maže poslední překliknutí v právě hraném dni.</li>
-                        <li><strong class="text-emerald-400">Statistiky:</strong> Hráč se ukáže v žebříčku až po odehrání min. 3 her. Smazaný hráč ze statistik zmizí.</li>
+                        <li><strong class="text-emerald-400">Statistiky:</strong> Žebříček řadí podle síly hráče, která férově zohledňuje počet hráčů u stolu, sílu soupeřů i počet odehraných her. Hráč se ukáže v žebříčku až po odehrání min. 3 her. Smazaný hráč ze statistik zmizí.</li>
                         <li><strong class="text-rose-400">Historie a Hráči:</strong> Destruktivní akce (mazání dnů a hráčů) jsou chráněny PINem.</li>
                     </ul>
                 </div>
@@ -228,14 +228,23 @@
                     <table class="w-full text-left">
                         <thead class="bg-gray-750 text-gray-400 text-[10px] sm:text-xs uppercase sticky top-0 bg-gray-800 border-b border-gray-700">
                             <tr>
-                                <th class="px-3 sm:px-4 py-3">Hráč</th>
-                                <th class="px-3 sm:px-4 py-3 text-center">Úspěšnost</th>
-                                <th class="px-3 sm:px-4 py-3 text-right">V / P</th>
+                                <th class="px-3 sm:px-4 py-3">Hráč <span class="normal-case font-normal">(V / P)</span></th>
+                                <th class="px-2 sm:px-4 py-3 text-center">Síla</th>
+                                <th class="px-3 sm:px-4 py-3 text-right">Úspěšnost</th>
                             </tr>
                         </thead>
                         <tbody id="statsTableBody" class="divide-y divide-gray-700 text-sm"></tbody>
                     </table>
                 </div>
+                <details class="mt-2 shrink-0 text-xs text-gray-400 bg-gray-800/60 border border-gray-700 rounded-xl px-3 py-2">
+                    <summary class="font-bold text-gray-300 cursor-pointer">ℹ️ Jak se počítá pořadí?</summary>
+                    <ul class="list-disc pl-4 mt-2 space-y-1">
+                        <li><strong class="text-amber-400">Síla</strong> zohledňuje počet hráčů u stolu, sílu soupeřů i počet odehraných her. <strong>1,00 = průměrný hráč</strong>; síla 2,00 znamená, že u stejného stolu vyhrává 2× častěji než průměrný hráč.</li>
+                        <li>Malá čísla pod silou = 95% rozpětí, kde skutečná síla nejspíš leží. S každou další hrou se zužuje. Když se rozpětí dvou hráčů hodně překrývají, je mezi nimi zatím spíš štěstí než rozdíl.</li>
+                        <li>Nováček začíná na 1,00 a od průměru se vzdaluje jen postupně, jak přibývají hry, takže ho pár šťastných výher hned nevystřelí nahoru. Jeho široké rozpětí ukazuje, že pořadí je zatím nejisté.</li>
+                        <li><strong>Oček.</strong> = úspěšnost, jakou by měl při čisté náhodě (1 ÷ počet hráčů u stolu). Zelená úspěšnost = nad očekáváním, červená = pod.</li>
+                    </ul>
+                </details>
                 <p class="text-center text-xs text-gray-500 mt-2 shrink-0">*Zobrazeni hráči s minimálně 3 odehranými hrami</p>
             </div>
 
@@ -306,6 +315,7 @@
                 if (!document.getElementById('screen-setup').classList.contains('hidden')) renderSetupPlayers();
                 if (!document.getElementById('screen-players').classList.contains('hidden')) renderManagePlayers();
                 if (currentSession) renderSessionFeed();
+                if (!document.getElementById('screen-stats').classList.contains('hidden')) loadAndRenderStats();
             });
         }
 
@@ -443,7 +453,12 @@
             renderSessionFeed();
         }
 
+        // Ochrana proti dvojitému klepnutí – jinak se jedna hra zapíše dvakrát a zkreslí statistiky.
+        let lastWinTapAt = 0;
         window.recordWin = async (winnerId) => {
+            const now = Date.now();
+            if (now - lastWinTapAt < 800) return;
+            lastWinTapAt = now;
             const loserIds = currentSession.playerIds.filter(id => id !== winnerId);
             await addDoc(collection(db, "games"), {
                 sessionId: currentSession.id,
@@ -457,7 +472,8 @@
             if (unsubscribeGames) unsubscribeGames();
             const q = query(collection(db, "games"), where("sessionId", "==", currentSession.id));
             unsubscribeGames = onSnapshot(q, (snapshot) => {
-                sessionGames = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+                // 'estimate': ještě neuložená hra dostane lokální čas, takže "Zpět" smaže opravdu tu poslední.
+                sessionGames = snapshot.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps: 'estimate' }) }));
                 sessionGames.sort((a, b) => (a.timestamp?.seconds || 0) - (b.timestamp?.seconds || 0));
                 renderSessionFeed();
             });
@@ -581,58 +597,227 @@
         };
 
         // ================= STATISTIKY =================
+        // Prostá úspěšnost (výhry / hry) je zkreslená:
+        //  - u stolu 2 hráčů má průměrný hráč 50 % výher, u stolu 6 hráčů jen 17 %,
+        //  - 2 výhry ze 3 her vystřelí nováčka nad hráče se stovkou her,
+        //  - nezohlední, jestli hráč porážel silné, nebo slabé soupeře.
+        // Proto pořadí určuje "síla" z Luceho modelu (Bradley–Terry pro hry, kde vyhrává jeden z N):
+        //     P(hráč i vyhraje u stolu S) = síla_i / Σ síla_j  (j ∈ S)
+        // a odhad je bayesovsky utlumený: každý hráč má navíc PRIOR_GAMES virtuálních výher
+        // a PRIOR_GAMES virtuálních proher 1 na 1 proti průměrnému hráči (síla 1).
+        // Hodnota 4 vyšla v simulacích karetních her (hodně náhody) jako nejpřesnější.
+        const MIN_GAMES_FOR_RANKING = 3;
+        const PRIOR_GAMES = 4;
+
+        let statsRenderToken = 0;
+
+        // Vyčistí hry: vynechá hry ze smazaných dnů, hry bez soupeře a duplicitní ID u stolu.
+        function cleanGames(rawGames, validSessionIds) {
+            const games = [];
+            for (const g of rawGames) {
+                if (!validSessionIds.has(g.sessionId)) continue;
+                if (typeof g.winnerId !== 'string' || !g.winnerId) continue;
+                const losers = Array.isArray(g.loserIds) ? g.loserIds : [];
+                const players = [g.winnerId, ...new Set(losers.filter(id => typeof id === 'string' && id && id !== g.winnerId))];
+                if (players.length < 2) continue;
+                games.push({ winner: g.winnerId, players });
+            }
+            return games;
+        }
+
+        // Inverzní matice (Gauss–Jordan s pivotací) – kovariance odhadů síly.
+        function invertMatrix(matrix) {
+            const n = matrix.length;
+            const a = matrix.map((row, i) => {
+                const r = Array.from(row);
+                for (let j = 0; j < n; j++) r.push(i === j ? 1 : 0);
+                return r;
+            });
+            for (let c = 0; c < n; c++) {
+                let p = c;
+                for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r;
+                [a[c], a[p]] = [a[p], a[c]];
+                const d = a[c][c];
+                for (let j = 0; j < 2 * n; j++) a[c][j] /= d;
+                for (let r = 0; r < n; r++) {
+                    if (r === c) continue;
+                    const f = a[r][c];
+                    if (f !== 0) for (let j = 0; j < 2 * n; j++) a[r][j] -= f * a[c][j];
+                }
+            }
+            return a.map(row => row.slice(n));
+        }
+
+        // Cílová funkce modelu v log-škále (θ = ln síla): log-věrohodnost všech her + virtuální hry,
+        // její gradient a informační matice (= záporná druhá derivace, z ní plyne i nejistota odhadu).
+        function evaluateModel(G, wins, theta) {
+            const n = theta.length;
+            const s = Array.from(theta, Math.exp);
+            let value = 0;
+            const grad = new Float64Array(n);
+            const info = Array.from({ length: n }, () => new Float64Array(n));
+            for (const g of G) {
+                let total = 0;
+                for (const i of g.p) total += s[i];
+                value += theta[g.w] - Math.log(total);
+                const pr = g.p.map(i => s[i] / total);
+                for (let a = 0; a < g.p.length; a++) {
+                    const i = g.p[a];
+                    grad[i] -= pr[a];
+                    info[i][i] += pr[a] * (1 - pr[a]);
+                    for (let b = 0; b < g.p.length; b++) {
+                        if (b !== a) info[i][g.p[b]] -= pr[a] * pr[b];
+                    }
+                }
+            }
+            for (let i = 0; i < n; i++) {
+                const pv = s[i] / (s[i] + 1);   // šance na výhru 1 na 1 proti průměrnému hráči
+                value += PRIOR_GAMES * theta[i] - 2 * PRIOR_GAMES * Math.log1p(s[i]);
+                grad[i] += wins[i] + PRIOR_GAMES - 2 * PRIOR_GAMES * pv;
+                info[i][i] += 2 * PRIOR_GAMES * pv * (1 - pv);
+            }
+            return { value, grad, info };
+        }
+
+        // Spočítá statistiky všech hráčů, kteří se objevili ve hrách (i smazaných – ovlivňují soupeře).
+        function computePlayerStats(games) {
+            const ids = [...new Set(games.flatMap(g => g.players))];
+            const n = ids.length;
+            const result = new Map();
+            if (n === 0) return result;
+
+            const index = new Map(ids.map((id, i) => [id, i]));
+            const G = games.map(g => ({ w: index.get(g.winner), p: g.players.map(id => index.get(id)) }));
+
+            const wins = new Float64Array(n);
+            const played = new Float64Array(n);
+            const expectedWins = new Float64Array(n);   // výhry, které by měl při čisté náhodě (Σ 1 / počet hráčů)
+            for (const g of G) {
+                wins[g.w]++;
+                for (const i of g.p) {
+                    played[i]++;
+                    expectedWins[i] += 1 / g.p.length;
+                }
+            }
+
+            // Newtonova metoda s půlením kroku – funkce je konkávní, takže najde přesné maximum
+            // (nejpravděpodobnější síly všech hráčů) obvykle do 10 kroků.
+            let theta = new Float64Array(n);
+            let model = evaluateModel(G, wins, theta);
+            for (let iter = 0; iter < 50; iter++) {
+                const inv = invertMatrix(model.info);
+                let step = inv.map(row => row.reduce((acc, x, j) => acc + x * model.grad[j], 0));
+                const maxStep = Math.max(...step.map(Math.abs));
+                if (maxStep < 1e-9) break;
+                if (maxStep > 3) step = step.map(x => x * 3 / maxStep);
+                let t = 1, trial, trialModel;
+                for (;;) {
+                    trial = theta.map((x, i) => x + t * step[i]);
+                    trialModel = evaluateModel(G, wins, trial);
+                    // Malý krok je už v oblasti kvadratické konvergence: tam je zlepšení pod přesností
+                    // výpočtu, takže se nedá posuzovat podle hodnoty funkce a přijme se rovnou.
+                    if (maxStep < 1e-3 || trialModel.value >= model.value || t < 1e-4) break;
+                    t /= 2;
+                }
+                theta = trial;
+                model = trialModel;
+            }
+            const s = Array.from(theta, Math.exp);
+
+            // Síla 1 je díky symetrickým virtuálním hrám přesně střed všech hráčů
+            // (platí Σ (síla − 1) / (síla + 1) = 0), takže 1,00 = průměrný hráč a nováček bez her má 1,00.
+
+            // Nejistota: kovariance = inverze informační matice, 95% interval = ±1,96 σ v log-škále.
+            // Bereme rozptyl síly vůči průměru party (nejistota společného posunu všech hráčů
+            // se při srovnání s průměrem vyruší). Váhy = linearizace podmínky středu.
+            const cov = invertMatrix(model.info);
+            const w = s.map(x => x / ((1 + x) * (1 + x)));
+            const wSum = w.reduce((acc, x) => acc + x, 0);
+            for (let i = 0; i < n; i++) w[i] /= wSum;
+            const covW = cov.map(row => row.reduce((acc, x, j) => acc + x * w[j], 0));
+            const wCovW = covW.reduce((acc, x, j) => acc + x * w[j], 0);
+
+            for (let i = 0; i < n; i++) {
+                const variance = cov[i][i] - 2 * covW[i] + wCovW;
+                const halfWidth = 1.96 * Math.sqrt(Math.max(variance, 0));
+                result.set(ids[i], {
+                    strength: s[i],
+                    strengthLow: s[i] * Math.exp(-halfWidth),
+                    strengthHigh: s[i] * Math.exp(halfWidth),
+                    wins: wins[i],
+                    games: played[i],
+                    losses: played[i] - wins[i],
+                    winRate: wins[i] / played[i],
+                    expectedWinRate: expectedWins[i] / played[i]
+                });
+            }
+            return result;
+        }
+
+        const formatNumber = (x, digits) => x.toLocaleString('cs-CZ', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+        const formatPercent = (x) => `${formatNumber(x * 100, 1)} %`;
+        const pluralGames = (n) => n === 1 ? 'hra' : (n >= 2 && n <= 4 ? 'hry' : 'her');
+
         async function loadAndRenderStats() {
+            const token = ++statsRenderToken;
             const tbody = document.getElementById('statsTableBody');
             tbody.innerHTML = `<tr><td colspan="3" class="px-4 py-8 text-center text-gray-500">Počítám statistiky...</td></tr>`;
 
-            const gamesSnap = await getDocs(collection(db, "games"));
-            const stats = {};
+            let playerStats;
+            try {
+                const [gamesSnap, sessionsSnap] = await Promise.all([
+                    getDocs(collection(db, "games")),
+                    getDocs(collection(db, "sessions"))
+                ]);
+                const validSessionIds = new Set(sessionsSnap.docs.map(d => d.id));
+                const games = cleanGames(gamesSnap.docs.map(d => d.data()), validSessionIds);
+                playerStats = computePlayerStats(games);
+            } catch (e) {
+                if (token !== statsRenderToken) return;
+                tbody.innerHTML = `<tr><td colspan="3" class="px-4 py-8 text-center text-rose-400 text-xs">Statistiky se nepodařilo načíst: ${e.message}</td></tr>`;
+                return;
+            }
+            if (token !== statsRenderToken) return; // mezitím se spustil novější přepočet
 
-            allPlayers.forEach(p => {
-                stats[p.id] = { name: p.name, wins: 0, losses: 0, total: 0 };
-            });
+            const list = allPlayers
+                .map(p => ({ name: p.name, ...playerStats.get(p.id) }))
+                .filter(s => s.games >= MIN_GAMES_FOR_RANKING);
 
-            gamesSnap.forEach(docSnap => {
-                const g = docSnap.data();
-                if (stats[g.winnerId]) {
-                    stats[g.winnerId].wins++;
-                    stats[g.winnerId].total++;
-                }
-                if (Array.isArray(g.loserIds)) {
-                    g.loserIds.forEach(lId => {
-                        if (stats[lId]) {
-                            stats[lId].losses++;
-                            stats[lId].total++;
-                        }
-                    });
-                }
-            });
-
-            let list = Object.values(stats)
-                .filter(s => s.total >= 3)
-                .map(s => {
-                    s.winrate = ((s.wins / s.total) * 100).toFixed(1);
-                    return s;
-                });
-
-            list.sort((a, b) => b.winrate - a.winrate || b.wins - a.wins);
+            list.sort((a, b) =>
+                b.strength - a.strength ||
+                b.games - a.games ||
+                a.name.localeCompare(b.name, 'cs')
+            );
 
             if (list.length === 0) {
-                tbody.innerHTML = `<tr><td colspan="3" class="px-4 py-8 text-center text-gray-400 text-xs">Zatím málo dat (hráč musí mít odehráno alespoň 3 hry).</td></tr>`;
+                tbody.innerHTML = `<tr><td colspan="3" class="px-4 py-8 text-center text-gray-400 text-xs">Zatím málo dat (hráč musí mít odehráno alespoň ${MIN_GAMES_FOR_RANKING} hry).</td></tr>`;
                 return;
             }
 
-            tbody.innerHTML = list.map((s, idx) => `
+            tbody.innerHTML = list.map((s, idx) => {
+                const rateColor = s.winRate > s.expectedWinRate ? 'text-emerald-400'
+                    : s.winRate < s.expectedWinRate ? 'text-rose-400' : 'text-gray-200';
+                return `
                 <tr class="${idx === 0 ? 'bg-amber-500/10' : ''}">
-                    <td class="px-3 sm:px-4 py-3.5 font-bold flex items-center gap-2">
-                        ${idx === 0 ? '👑' : ''} <span class="truncate max-w-[100px] sm:max-w-none">${s.name}</span>
+                    <td class="px-3 sm:px-4 py-3">
+                        <div class="flex items-center gap-2 font-bold">
+                            <span class="w-5 shrink-0 text-center text-xs text-gray-500">${idx === 0 ? '👑' : `${idx + 1}.`}</span>
+                            <span class="truncate max-w-[110px] sm:max-w-[180px]">${s.name}</span>
+                        </div>
+                        <div class="pl-7 mt-0.5 text-[11px] text-gray-400 whitespace-nowrap">
+                            ${s.games} ${pluralGames(s.games)} · <span class="text-emerald-400 font-semibold">${s.wins}</span> / <span class="text-rose-400 font-semibold">${s.losses}</span>
+                        </div>
                     </td>
-                    <td class="px-3 sm:px-4 py-3.5 text-center font-bold text-amber-400">${s.winrate}%</td>
-                    <td class="px-3 sm:px-4 py-3.5 text-right text-[11px] sm:text-xs text-gray-300">
-                        <span class="text-emerald-400 font-semibold">${s.wins}</span> / <span class="text-rose-400 font-semibold">${s.losses}</span>
+                    <td class="px-2 sm:px-4 py-3 text-center">
+                        <div class="font-black text-base text-amber-400">${formatNumber(s.strength, 2)}</div>
+                        <div class="text-[10px] text-gray-500 whitespace-nowrap">${formatNumber(s.strengthLow, 2)}–${formatNumber(s.strengthHigh, 2)}</div>
+                    </td>
+                    <td class="px-3 sm:px-4 py-3 text-right">
+                        <div class="font-semibold ${rateColor} whitespace-nowrap">${formatPercent(s.winRate)}</div>
+                        <div class="text-[10px] text-gray-500 whitespace-nowrap">oček. ${formatPercent(s.expectedWinRate)}</div>
                     </td>
                 </tr>
-            `).join('');
+            `}).join('');
         }
     </script>
 </body>
