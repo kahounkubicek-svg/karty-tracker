@@ -6,8 +6,8 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 import {
     MIN_GAMES, gamePlayers, leaderboard, summarize, dayScore, filterPeriod,
-    sortGames, playerDetail, isoDate, gameDay
-} from "./stats.js?v=2";
+    sortGames, playerDetail, strengthRange, isoDate, gameDay
+} from "./stats.js?v=3";
 
 const app = initializeApp({
     apiKey: "AIzaSyA0ea1lrXK4qr5ZQvcWYlovp1vMTAYETio",
@@ -191,10 +191,11 @@ function watchAllGames() {
     onSnapshot(collection(db, 'games'), snap => { state.allGames = snap.docs.map(toGame); refresh(); }, fail);
 }
 
-/** Všechny hry s datem herního dne. */
+/** Hry s datem herního dne; hry, které zbyly po smazaném dni, se nepočítají. */
 function datedGames() {
     const dates = new Map((state.sessions || []).map(s => [s.id, s.date]));
-    return state.allGames.map(g => ({ ...g, date: dates.get(g.sessionId) || (g.time ? isoDate(new Date(g.time)) : '') }));
+    return state.allGames.filter(g => dates.has(g.sessionId))
+        .map(g => ({ ...g, date: dates.get(g.sessionId) || (g.time ? isoDate(new Date(g.time)) : '') }));
 }
 
 // ================= OBRAZOVKY =================
@@ -377,6 +378,7 @@ const screens = {
                 <p>100 je průměrný hráč. Kdo má 150, vyhrává proti průměrným soupeřům zhruba jedenapůlkrát častěji než oni.</p>
                 <p>Počítá se s tím, kolik lidí u stolu sedělo a jak silní jsou. Vyhrát v pěti proti dobrým hráčům proto znamená víc než ve dvou proti slabému.</p>
                 <p>Po pár hrách se síla drží blízko 100, aby o pořadí nerozhodlo krátké štěstí. S každou další hrou víc odpovídá skutečným výsledkům.</p>
+                <p>V detailu hráče je rozpětí, kde jeho skutečná síla nejspíš leží. Když se rozpětí dvou hráčů hodně překrývají, může být rozdíl mezi nimi jen štěstí.</p>
                 <p>V žebříčku je každý, kdo má ve zvoleném období aspoň ${MIN_GAMES} hry.</p>
             </details>
         </div>`,
@@ -408,11 +410,12 @@ const screens = {
             const games = filterPeriod(datedGames(), state.period, gameDay(new Date()));
             const r = summarize(games).get(id);
             if (!r) return put('detail', `<p class="empty">V tomto období tu nejsou žádné hry.</p>`);
-            const d = playerDetail(games, id);
+            const d = playerDetail(games, id), range = strengthRange(games, id);
             const label = { month: 'Tento měsíc', year: 'Tento rok', all: 'Celkem' }[state.period];
             put('detail', `
                 <div class="center"><div class="hero amber">${r.strength}</div>
-                    <p class="muted">Síla, kde 100 je průměr · ${label}</p></div>
+                    <p class="muted">Síla, kde 100 je průměr · ${label}</p>
+                    <p class="muted small" id="range">Skutečná síla je nejspíš mezi ${range.low} a ${range.high}</p></div>
                 <div class="list facts">
                     <div><span class="muted">Výhry a prohry</span><b>${r.wins} / ${r.losses} (${decimal(r.winrate)} %)</b></div>
                     <div><span class="muted">Průměrný hráč by vyhrál</span><b>${decimal(r.expected)}×</b></div>

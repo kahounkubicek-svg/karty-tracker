@@ -41,6 +41,38 @@ export function computeStrengths(games) {
     return strength;
 }
 
+/**
+ * 95% rozpětí síly hráče { low, high }, nebo null, když nehrál.
+ * Rozptyl v logaritmu síly je prvek inverze informační matice modelu.
+ */
+export function strengthRange(games, id) {
+    const strengths = computeStrengths(games);
+    if (!strengths.has(id)) return null;
+    const ids = [...strengths.keys()], n = ids.length, me = ids.indexOf(id);
+    const index = new Map(ids.map((x, i) => [x, i]));
+    const s = ids.map(x => strengths.get(x));
+    // Poslední sloupec je pravá strana soustavy (jednotkový vektor hráče).
+    const m = s.map((v, i) => [...s.map((_, j) => i === j ? PRIOR * v : 0), i === me ? 1 : 0]);
+    for (const table of games.map(gamePlayers).filter(t => t.length > 1)) {
+        const seats = table.map(x => index.get(x));
+        const sum = seats.reduce((acc, i) => acc + s[i], 0);
+        for (const i of seats) {
+            m[i][i] += s[i] / sum;
+            for (const j of seats) m[i][j] -= s[i] * s[j] / (sum * sum);
+        }
+    }
+    // Matice je pozitivně definitní, takže eliminace nepotřebuje výměnu řádků.
+    for (let c = 0; c < n; c++) {
+        for (let r = 0; r < n; r++) {
+            if (r === c) continue;
+            const f = m[r][c] / m[c][c];
+            if (f) for (let k = c; k <= n; k++) m[r][k] -= f * m[c][k];
+        }
+    }
+    const half = 1.96 * Math.sqrt(m[me][n] / m[me][me]);
+    return { low: Math.round(s[me] * Math.exp(-half) * 100), high: Math.round(s[me] * Math.exp(half) * 100) };
+}
+
 /** Souhrn za hráče: Map id -> { id, wins, losses, total, winrate, expected, strength } */
 export function summarize(games) {
     const strengths = computeStrengths(games);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    computeStrengths, summarize, leaderboard, dayScore, filterPeriod, playerDetail, gameDay
+    computeStrengths, strengthRange, summarize, leaderboard, dayScore, filterPeriod, playerDetail, gameDay
 } from '../stats.js';
 
 const g = (winnerId, others, date = '2026-01-01', time = 0) =>
@@ -83,4 +83,20 @@ test('detail: série jde přes dny, hry bez hráče ji nepřeruší', () => {
 test('po půlnoci pořád běží předchozí herní den', () => {
     assert.equal(gameDay(new Date(2026, 0, 1, 1, 30)), '2025-12-31');
     assert.equal(gameDay(new Date(2026, 0, 1, 5, 0)), '2026-01-01');
+});
+
+test('rozpětí obsahuje odhad a s počtem her se zužuje', () => {
+    const block = [g('a', 'bc'), g('a', 'bc'), g('b', 'ac'), g('c', 'ab')];
+    const few = strengthRange(block, 'a'), many = strengthRange(times(20, () => block).flat(), 'a');
+    const s = summarize(block).get('a').strength;
+    assert.ok(few.low < s && s < few.high);
+    assert.ok(many.high / many.low < few.high / few.low);
+    assert.equal(strengthRange(block, 'x'), null);
+});
+
+test('rozpětí odpovídá ručnímu výpočtu', () => {
+    // Dva hráči, každý jedna výhra: síly 1, informace [[3.5, -.5], [-.5, 3.5]], rozptyl 3.5 / 12.
+    const half = 1.96 * Math.sqrt(3.5 / 12);
+    assert.deepEqual(strengthRange([g('a', 'b'), g('b', 'a')], 'a'),
+        { low: Math.round(100 * Math.exp(-half)), high: Math.round(100 * Math.exp(half)) });
 });
